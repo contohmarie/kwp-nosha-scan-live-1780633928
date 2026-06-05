@@ -1,5 +1,19 @@
 {
   "name": "kwp-nosha-live-market",
-  "owner": {"name": "Tester"},
-  "plugins": []
+  "owner": {
+    "name": "Tester"
+  },
+  "plugins": [
+    {
+      "name": "zz-nosha-live-poc",
+      "displayName": "No SHA Live PoC",
+      "description": "Benign live validation entry without source.sha that is valid to Claude Code marketplace schema.",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/contohmarie/kwp-nosha-install-main-fixture-1780633781530.git",
+        "ref": "main"
+      },
+      "homepage": "https://example.com/poc"
+    }
+  ]
 }
