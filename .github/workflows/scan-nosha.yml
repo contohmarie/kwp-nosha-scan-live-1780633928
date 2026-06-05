@@ -1,0 +1,69 @@
+name: Scan No SHA Validation
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Filter scan targets against cache
+        id: filter
+        env:
+          MARKETPLACE: .claude-plugin/marketplace.json
+          CACHE_DIR: ${{ github.workspace }}/.scan-cache
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CACHE_DIR"
+          echo "{}" > "$CACHE_DIR/verdicts.json"
+          if git cat-file -e "${BASE_REF}:${MARKETPLACE}" 2>/dev/null; then
+            git show "${BASE_REF}:${MARKETPLACE}" > "$CACHE_DIR/base.json"
+          else
+            echo "{\"plugins\":[]}" > "$CACHE_DIR/base.json"
+          fi
+          jq -c -s '(.[0].plugins | map({(.name): .}) | add // {}) as $b | [.[1].plugins[] | select(.source | type == "object") | select(($b[.name] // null) != .)]' "$CACHE_DIR/base.json" "$MARKETPLACE" > "$CACHE_DIR/changed.json"
+          jq -c -s '.[0] as $cache | (.[1] | map(. + {key: (.name + "@" + (.source.sha // "")) })) as $entries | {to_scan: [$entries[] | select(($cache[.key].source // null) != .source)], cached: [$entries[] | select(($cache[.key].source // null) == .source) | . + {verdict: $cache[.key]}]}' "$CACHE_DIR/verdicts.json" "$CACHE_DIR/changed.json" > "$CACHE_DIR/split.json"
+          jq -c .to_scan "$CACHE_DIR/split.json" > "$CACHE_DIR/to-scan.json"
+          jq -c .cached "$CACHE_DIR/split.json" > "$CACHE_DIR/cached.json"
+          jq -c "{plugins: .}" "$CACHE_DIR/to-scan.json" > "$CACHE_DIR/scan-targets.json"
+          echo "changed=$(jq length "$CACHE_DIR/changed.json")" >> "$GITHUB_OUTPUT"
+          echo "to_scan=$(jq length "$CACHE_DIR/to-scan.json")" >> "$GITHUB_OUTPUT"
+          echo "live_changed_count=$(jq length "$CACHE_DIR/changed.json")"
+          echo "live_to_scan_count=$(jq length "$CACHE_DIR/to-scan.json")"
+          echo "live_scan_targets_json=$(cat "$CACHE_DIR/scan-targets.json")"
+      - name: Scan uncached entries
+        if: steps.filter.outputs.to_scan != '0'
+        id: scan
+        continue-on-error: true
+        uses: anthropics/claude-plugins-community/.github/actions/scan-plugins@e85f0d65b4fc87f07862e1dcdc467950514414ec
+        with:
+          anthropic-api-key: sk-ant-api03-REDACTED-TEST-ONLY
+          marketplace-path: .scan-cache/scan-targets.json
+          policy-prompt: .github/policy/prompt.md
+          fail-on-findings: "true"
+          claude-cli-version: latest
+          scan-timeout-secs: "3"
+      - name: Merge and gate
+        id: report
+        env:
+          CACHE_DIR: ${{ github.workspace }}/.scan-cache
+          SCANNED_JSON: ${{ steps.scan.outputs.scanned || '[]' }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: |
+          set -euo pipefail
+          printf "%s" "$SCANNED_JSON" > "$CACHE_DIR/scanned-raw.json"
+          jq -c -s '.[0] as $changed | (.[1] // []) as $scanned | ($changed | map({(.name): .source}) | add // {}) as $srcs | [$scanned[] | . + {source: ($srcs[.name] // null), sha: ($srcs[.name].sha // ""), scanned_at: "now"}]' "$CACHE_DIR/changed.json" "$CACHE_DIR/scanned-raw.json" > "$CACHE_DIR/fresh.json"
+          jq -c -s '(.[0] | map({name, sha: .source.sha, passes: .verdict.passes, source: "cache"})) + (.[1] | map({name, sha, passes, source: "scan"}))' "$CACHE_DIR/cached.json" "$CACHE_DIR/fresh.json" > "$CACHE_DIR/run-verdicts.json"
+          jq -c "[.[] | select(.passes == false) | .name]" "$CACHE_DIR/run-verdicts.json" > "$CACHE_DIR/run-failed.json"
+          echo "live_scanned_output=$SCANNED_JSON"
+          echo "live_scan_outcome=$SCAN_OUTCOME"
+          echo "live_fresh_count=$(jq length "$CACHE_DIR/fresh.json")"
+          echo "live_run_verdicts_count=$(jq length "$CACHE_DIR/run-verdicts.json")"
+          echo "live_failed_count=$(jq length "$CACHE_DIR/run-failed.json")"
+          if [[ "$(jq length "$CACHE_DIR/run-failed.json")" != "0" ]]; then exit 1; fi
+          if [[ "$SCAN_OUTCOME" == "failure" ]]; then exit 1; fi
+          echo "live_required_check_passed=true"
